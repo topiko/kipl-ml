@@ -61,6 +61,9 @@ class Feats(StrEnum):
     DIR_PROBS = "dir_probs"
     UP_BUFFER = "up_buffer"
     UP_COUNT = "up_count"
+    BW_BUDGET = "bw_budget"  # Allowed extra packets / normal packet.
+    CUM_NORMAL_COUNT = "cum_normal_count"
+    CUM_DECOY_COUNT = "cum_decoy_count"
     UP_DECOY_COUNT = "up_decoy_count"
     DOWN_BUFFER = "down_buffer"
     DOWN_COUNT = "down_count"

@@ -175,6 +175,24 @@ def brick_policy_rollout(  # noqa: C901
     recurrent = getattr(policy, "is_recurrent", False)
     policy_state: torch.Tensor | None = None
 
+    budgets = np.zeros(bs)
+    if Feats.BW_BUDGET in policy.features:
+        pct = getattr(policy, "train_env", {}).get("bw_budgets_pct", ())
+        if not pct or any(not np.isfinite(v) or v < 0 for v in pct):
+            raise ValueError("Expected finite nonnegative bw_budgets_pct")
+        budgets = np.random.default_rng(seed).choice(pct, size=bs) / 100.0
+    cumulative_normal = np.zeros(bs)
+    cumulative_decoy = np.zeros(bs)
+
+    def observation(idx, feature, *args):
+        if feature == Feats.BW_BUDGET:
+            return float(budgets[idx])
+        if feature == Feats.CUM_NORMAL_COUNT:
+            return float(cumulative_normal[idx])
+        if feature == Feats.CUM_DECOY_COUNT:
+            return float(cumulative_decoy[idx])
+        return _feature_value(feature, *args)
+
     def apply_policy(
         fd_w_tensor_all: dict[Feats, torch.Tensor],
         active_for_policy: np.ndarray,
@@ -254,9 +272,9 @@ def brick_policy_rollout(  # noqa: C901
     if initial_active.any():
         initial_values = {
             feature: [
-                _feature_value(feature, 0, 0, 0.0, 0.0, 0.0, 0.0)
+                observation(idx, feature, 0, 0, 0.0, 0.0, 0.0, 0.0)
+                for idx in np.flatnonzero(initial_active)
             ]
-            * int(initial_active.sum())
             for feature in fd_features
         }
         apply_policy(_feature_tensors(initial_values), initial_active)
@@ -298,6 +316,8 @@ def brick_policy_rollout(  # noqa: C901
                 ((dirs == DOWNLOAD) & (decoys != 0)).sum().item()
             )
             n_packets[idx] += times.numel()
+            cumulative_normal[idx] += up_count + down_count
+            cumulative_decoy[idx] += up_decoy_count + down_decoy_count
 
             current_bin = int(next_bins[idx])
             next_bins[idx] += 1
@@ -311,8 +331,8 @@ def brick_policy_rollout(  # noqa: C901
                 packet_cutoffs += 1
             if endpoint is not None:
                 end_features = _feature_tensors({
-                    feature: [_feature_value(
-                        feature, current_bin, 1, up_count, down_count,
+                    feature: [observation(
+                        idx, feature, current_bin, 1, up_count, down_count,
                         up_decoy_count, down_decoy_count,
                     )] for feature in fd_features
                 })
@@ -348,8 +368,8 @@ def brick_policy_rollout(  # noqa: C901
             active_for_policy[idx] = True
             for feature in fd_features:
                 fd_w[feature].append(
-                    _feature_value(
-                        feature,
+                    observation(
+                        idx, feature,
                         current_bin,
                         1,
                         up_count,
