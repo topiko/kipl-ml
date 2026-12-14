@@ -47,8 +47,8 @@ def _pad_short_trace(
 
     if asset_key == Feats.TIMES:
         warnings.warn(
-            "Padding Feats.TIMES by repeating the last timestamp is legacy behavior and "
-            "may break once batch padding uses explicit sentinels only.",
+            "Padding Feats.TIMES by repeating the last timestamp is legacy behavior "
+            "and may break once batch padding uses explicit sentinels only.",
             DeprecationWarning,
             stacklevel=2,
         )
@@ -751,6 +751,17 @@ class _TAM(_TR):
             return counts > 0
         return torch.ones_like(counts, dtype=torch.bool)
 
+    def _warn_padding(self) -> None:
+        if not self.padding_warned:
+            warnings.warn(
+                "TAM padding-specific transforms still rely on the packet-level DECOY "
+                "flag; this legacy naming will need a cleanup pass if packet padding "
+                "semantics change.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            self.padding_warned = True
+
     def __call__(self, trace: dict[Feats, torch.Tensor]) -> dict[Feats, torch.Tensor]:
         times = trace[assets.TIMES]
         dirs = trace[assets.DIRS]
@@ -769,14 +780,7 @@ class _TAM(_TR):
             packet_mask = dirs != 0
 
         if self.DECOY:
-            if not self.padding_warned:
-                warnings.warn(
-                    "TAM padding-specific transforms still rely on the packet-level DECOY "
-                    "flag; this legacy naming will need a cleanup pass if packet padding semantics change.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
-                self.padding_warned = True
+            self._warn_padding()
             try:
                 packet_mask = packet_mask & (trace[Feats.DECOY] == 1)
             except KeyError:
@@ -953,6 +957,17 @@ class FeatureTrs:
 
     def transform_batch(
         self, trace_batch: dict[Feats, torch.Tensor], pad_val: float | None = None
+    ) -> dict[Feats, torch.Tensor]:
+        from kipl_ml.trace.tam_batch import transform_tam_batch
+
+        if pad_val is None:
+            result = transform_tam_batch(self._feature_trs, trace_batch)
+            if result is not None:
+                return result
+        return self._transform_batch_general(trace_batch, pad_val)
+
+    def _transform_batch_general(
+        self, trace_batch: dict[Feats, torch.Tensor], pad_val: float | None = None,
     ) -> dict[Feats, torch.Tensor]:
         # Very inefficient implementation, but ok for now
         bs = trace_batch[next(iter(trace_batch))].shape[0]

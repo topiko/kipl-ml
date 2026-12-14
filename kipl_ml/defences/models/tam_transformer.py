@@ -1,4 +1,4 @@
-"""Causal, finite-horizon TAM classifier with the discriminator's per-bin API."""
+"""Causal TAM classifier with the discriminator's per-bin API."""
 
 from collections.abc import Sequence
 from typing import Any, cast
@@ -94,7 +94,7 @@ class CausalTAMTransformer(nn.Module):
         nlayer: int = 2,
         dim_feedforward: int = 256,
         dropout: float = 0.15,
-        max_tokens: int = 300,
+        max_tokens: int | None = 300,
         predict_ks: int = 11,
         tam_dict: dict | None = None,
         positional_encoding: str = "learned",
@@ -104,13 +104,17 @@ class CausalTAMTransformer(nn.Module):
                    Feats.TAM_TIMES, *TAM_TIME_STD_FEATURES}
         if not features or not set(features).issubset(allowed):
             raise ValueError("Transformer requires TAM count/time features")
-        if min(n_classes, d_model, nhead, nlayer, dim_feedforward, max_tokens,
+        if min(n_classes, d_model, nhead, nlayer, dim_feedforward,
                predict_ks) <= 0 or d_model % nhead:
             raise ValueError(
                 "Positive dimensions and d_model divisible by nhead required"
             )
         if positional_encoding not in {"learned", "rope"}:
             raise ValueError("positional_encoding must be 'learned' or 'rope'")
+        if max_tokens is None and positional_encoding != "rope":
+            raise ValueError("Unlimited tokens require RoPE positional encoding")
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError("max_tokens must be positive or None")
         if positional_encoding == "rope" and (d_model // nhead) % 2:
             raise ValueError("RoPE requires an even attention head dimension")
         self.features = list(features)
@@ -127,10 +131,10 @@ class CausalTAMTransformer(nn.Module):
             "positional_encoding": positional_encoding,
         }
         self.input_projection = nn.Linear(len(features), d_model)
-        self.position = (
-            nn.Embedding(max_tokens, d_model) if positional_encoding == "learned"
-            else None
-        )
+        self.position = None
+        if positional_encoding == "learned":
+            assert max_tokens is not None
+            self.position = nn.Embedding(max_tokens, d_model)
         # Construct layers independently rather than cloning one initialization.
         self.layers = nn.ModuleList([
             RoPEEncoderLayer(d_model, nhead, dim_feedforward, dropout)
@@ -152,7 +156,7 @@ class CausalTAMTransformer(nn.Module):
         if values.ndim != 3:
             raise ValueError("TAM inputs must have shape (batch, tokens)")
         bs, tokens, _ = values.shape
-        if not 1 <= tokens <= self.max_tokens:
+        if tokens < 1 or (self.max_tokens is not None and tokens > self.max_tokens):
             raise ValueError(
                 f"Transformer supports 1..{self.max_tokens} tokens; got {tokens}"
             )
