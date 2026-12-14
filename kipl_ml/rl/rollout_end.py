@@ -4,6 +4,8 @@ import torch
 
 from kipl_ml.trace.enums import Feats
 
+_TERMINAL_REASONS = ("all_normal_processed", "exhausted")
+
 
 class RolloutEnd:
     """Optional collector enabling hard cutoffs and normal-packet termination.
@@ -20,19 +22,26 @@ class RolloutEnd:
         self.features: dict[Feats, torch.Tensor] = {}
         self.reasons: list[str | None] = [None] * batch_size
 
-    def record(
-        self, index: int, features: dict[Feats, torch.Tensor],
-        native_reason: str | None, cutoff: str | None, time_step_s: float,
+    @staticmethod
+    def should_record(
+        index: int, native_reason: str | None, cutoff: str | None,
     ) -> bool:
+        """Check the boundary before materializing its observation tensors."""
         if native_reason == "max_sim_steps":
             raise RuntimeError(
                 f"simulator iteration budget exhausted for instance {index}"
             )
         if native_reason == "max_trace_length":
             raise RuntimeError("bootstrap requires a complete observation window")
-        terminal = native_reason in {"all_normal_processed", "exhausted"}
-        if not terminal and cutoff is None:
+        return native_reason in _TERMINAL_REASONS or cutoff is not None
+
+    def record(
+        self, index: int, features: dict[Feats, torch.Tensor],
+        native_reason: str | None, cutoff: str | None, time_step_s: float,
+    ) -> bool:
+        if not self.should_record(index, native_reason, cutoff):
             return False
+        terminal = native_reason in _TERMINAL_REASONS
         self.terminated[index] = terminal
         self.truncated[index] = not terminal
         self.reasons[index] = native_reason if terminal else cutoff
@@ -62,11 +71,18 @@ class RolloutEnd:
         """Append endpoint at each truncated row's own length, before padding."""
         lengths = fd[Feats.SEQ_LENS]
         rows = self.truncated.nonzero().flatten()
+        if rows.numel() == 0:
+            return fd
+        critic_lengths = lengths + self.truncated.long()
+        # A shorter truncated row can use existing batch padding. An unused
+        # trailing column breaks chunked critics at a detach-period boundary.
+        width = int(critic_lengths.max())
         result = {}
         for key, endpoint in self.features.items():
             value = fd[key]
-            extended = torch.cat((value, torch.zeros_like(value[:, :1])), dim=1)
+            extra = value.new_zeros((value.shape[0], 1))
+            extended = torch.cat((value, extra), dim=1)[:, :width]
             extended[rows, lengths[rows]] = endpoint[rows, 0].to(value.dtype)
             result[key] = extended
-        result[Feats.SEQ_LENS] = lengths + self.truncated.long()
+        result[Feats.SEQ_LENS] = critic_lengths
         return result

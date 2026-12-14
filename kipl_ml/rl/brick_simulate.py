@@ -149,7 +149,7 @@ def brick_policy_rollout(  # noqa: C901
     next_bins = np.zeros(bs, dtype=np.int64)
     n_packets = np.zeros(bs, dtype=np.int64)
     packet_cutoffs = 0
-    X_obs_l: list[dict[Feats, list[torch.Tensor]]] = [
+    X_obs_l: list[dict[Feats, list[np.ndarray]]] = [
         {Feats.TIMES: [], Feats.DIRS: [], Feats.DECOY: []} for _ in range(bs)
     ]
     fd_features = tuple(
@@ -161,6 +161,7 @@ def brick_policy_rollout(  # noqa: C901
         Feats.CURRENT_SERVER_BRICK: [],
     }
     actions_l: list[StepActions] = [[] for _ in range(bs)]
+    history_rows: list[np.ndarray] = []
     act_time_bins_l: list[torch.Tensor] = []
     log_ps_l: list[torch.Tensor] = []
     sel_probs_l: list[torch.Tensor] = []
@@ -177,28 +178,47 @@ def brick_policy_rollout(  # noqa: C901
 
     budgets = np.zeros(bs)
     if Feats.BW_BUDGET in policy.features:
-        pct = getattr(policy, "train_env", {}).get("bw_budgets_pct", ())
-        if not pct or any(not np.isfinite(v) or v < 0 for v in pct):
-            raise ValueError("Expected finite nonnegative bw_budgets_pct")
-        budgets = np.random.default_rng(seed).choice(pct, size=bs) / 100.0
+        env = getattr(policy, "train_env", {})
+        rng = np.random.default_rng(seed)
+        bounds = env.get("bw_budget_range_pct")
+        if bounds is not None:
+            if (len(bounds) != 2 or not np.isfinite(bounds).all()
+                    or not 0 < bounds[0] < bounds[1]):
+                raise ValueError("Expected positive, increasing bw_budget_range_pct")
+            budgets = rng.uniform(*bounds, size=bs) / 100.0
+        else:
+            pct = env.get("bw_budgets_pct", ())
+            if not pct or any(not np.isfinite(v) or v < 0 for v in pct):
+                raise ValueError("Expected finite nonnegative bw_budgets_pct")
+            budgets = rng.choice(pct, size=bs) / 100.0
     cumulative_normal = np.zeros(bs)
     cumulative_decoy = np.zeros(bs)
 
-    def observation(idx, feature, *args):
-        if feature == Feats.BW_BUDGET:
-            return float(budgets[idx])
-        if feature == Feats.CUM_NORMAL_COUNT:
-            return float(cumulative_normal[idx])
-        if feature == Feats.CUM_DECOY_COUNT:
-            return float(cumulative_decoy[idx])
-        return _feature_value(feature, *args)
+    def observations(indices, bins, n_steps, counts):
+        up, down, up_decoy, down_decoy = counts[indices].T
+        values = {
+            Feats.TIME_BINS: bins[indices],
+            Feats.Dt_BINS: np.full(len(indices), n_steps, dtype=np.int64),
+            Feats.UP_COUNT: up,
+            Feats.DOWN_COUNT: down,
+            Feats.UP_DECOY_COUNT: up_decoy,
+            Feats.DOWN_DECOY_COUNT: down_decoy,
+            Feats.SILENCE_FLAG: (up == 0) & (down == 0),
+            Feats.BW_BUDGET: budgets[indices],
+            Feats.CUM_NORMAL_COUNT: cumulative_normal[indices],
+            Feats.CUM_DECOY_COUNT: cumulative_decoy[indices],
+        }
+        try:
+            return _feature_tensors({f: values[f] for f in fd_features}, device)
+        except KeyError as error:
+            feature = error.args[0]
+            raise ValueError(f"unsupported brick policy feature: {feature}") from error
 
     def apply_policy(
         fd_w_tensor_all: dict[Feats, torch.Tensor],
         active_for_policy: np.ndarray,
     ) -> None:
         nonlocal policy_state
-        fd_w_tensor_all = dict_to_device(fd_w_tensor_all, device=device)
         policy_input_features = tuple(
             dict.fromkeys((Feats.TIME_BINS, Feats.Dt_BINS, *policy.features))
         )
@@ -211,7 +231,10 @@ def brick_policy_rollout(  # noqa: C901
             controller.current_server_bricks(active_for_policy),
             device=device,
         )
-        active_t = torch.as_tensor(active_for_policy, device=device)
+        # Integer indices avoid repeated CUDA nonzero/synchronization during
+        # state gathering and history scattering.
+        active_indices = np.flatnonzero(active_for_policy)
+        active_t = torch.as_tensor(active_indices, device=device)
         if (policy_state is not None and detach_period and detach_period > 0
                 and len(act_time_bins_l) % detach_period == 0):
             policy_state = policy_state.detach()
@@ -240,7 +263,10 @@ def brick_policy_rollout(  # noqa: C901
             # as the active batch shrinks. Finished histories are no longer needed.
             policy_state = _densify(next_state, active_t, bs)
 
-        active_t = torch.as_tensor(active_for_policy, device=act_time_bins_a.device)
+        # Keep the active rows ragged during simulation. Pad all decisions in
+        # one scatter per history field after the rollout, rather than launching
+        # a fill/scatter for every field at every decision.
+        history_rows.append(active_indices + len(act_time_bins_l) * bs)
         # V(s_t) must see the brick active before sampling a_t, not the newly
         # selected brick. Record the same current state passed to the actor.
         for feature, current in (
@@ -248,36 +274,28 @@ def brick_policy_rollout(  # noqa: C901
             (Feats.CURRENT_SERVER_BRICK, current_server),
         ):
             brick_state_steps[feature].append(
-                _densify(current.unsqueeze(1), active_t, bs, fill_value=-1)
-                .detach()
-                .cpu()
+                current.unsqueeze(1).detach()
             )
+        # Histories are consumed on this device after the rollout. Keeping them
+        # here avoids a GPU -> CPU -> GPU round trip at every decision.
         for feature in fd_features:
-            fd_steps[feature].append(
-                _densify(fd_w_tensor_all[feature], active_t, bs).cpu()
-            )
-        act_time_bins_l.append(
-            _densify(act_time_bins_a, active_t, bs, fill_value=-1).detach().cpu()
-        )
-        log_ps_l.append(_densify(log_ps_a, active_t, bs))
-        sel_probs_l.append(_densify(sel_probs_a, active_t, bs))
-        values_actor_l.append(_densify(values_a, active_t, bs))
+            fd_steps[feature].append(fd_w_tensor_all[feature])
+        act_time_bins_l.append(act_time_bins_a.detach())
+        log_ps_l.append(log_ps_a)
+        sel_probs_l.append(sel_probs_a)
+        values_actor_l.append(values_a)
         for name, key in entropy_keys.items():
-            entropy_steps[name].append(_densify(ent_a[key], active_t, bs))
-        for local_idx, batch_idx in enumerate(np.nonzero(active_for_policy)[0]):
+            entropy_steps[name].append(ent_a[key])
+        for local_idx, batch_idx in enumerate(active_indices):
             actions_l[int(batch_idx)].append(actions_a[local_idx])
         controller.select(actions_a, active_for_policy)
 
     initial_active = ~np.asarray(controller.is_done(), dtype=bool)
     if initial_active.any():
-        initial_values = {
-            feature: [
-                observation(idx, feature, 0, 0, 0.0, 0.0, 0.0, 0.0)
-                for idx in np.flatnonzero(initial_active)
-            ]
-            for feature in fd_features
-        }
-        apply_policy(_feature_tensors(initial_values), initial_active)
+        apply_policy(observations(
+            np.flatnonzero(initial_active), next_bins, 0,
+            np.zeros((bs, 4), dtype=np.int64),
+        ), initial_active)
 
     for _step in range(max_steps):
         simulator_done = np.asarray(controller.is_done(), dtype=bool)
@@ -292,34 +310,33 @@ def brick_policy_rollout(  # noqa: C901
                for idx, reason in enumerate(reasons)):
             raise RuntimeError("brick simulator iteration budget exhausted")
         active_for_policy = np.zeros(bs, dtype=bool)
-        fd_w: dict[Feats, list[float]] = {f: [] for f in fd_features}
+        counts = np.zeros((bs, 4), dtype=np.int64)
+        current_bins = next_bins.copy()
 
         for idx, window in enumerate(windows):
             if not active[idx]:
                 continue
-            times = torch.tensor(window[0] / 1e9).float()
-            dirs = torch.tensor(window[1]).float()
-            decoys = torch.tensor(window[2]).float()
-            if times.numel() > 0:
+            # Preserve the old float32 packet representation and own each
+            # window's storage even if a controller reuses its output buffers.
+            # Keep windows in NumPy until final packet-history assembly.
+            times = (window[0] / 1e9).astype(np.float32)
+            dirs = window[1].astype(np.float32)
+            decoys = window[2].astype(np.float32)
+            if times.size > 0:
                 X_obs_l[idx][Feats.TIMES].append(times)
                 X_obs_l[idx][Feats.DIRS].append(dirs)
                 X_obs_l[idx][Feats.DECOY].append(decoys)
 
-            # TODO (deferred): Share window-statistics primitives with TAM and
-            # simulate.py through an online observation builder. Keep simulator
-            # state/window handling in this adapter; preserve normal/decoy separation,
-            # completed-window timing, initial observations, and pre-action brick IDs.
-            up_count = float(((dirs == UPLOAD) & (decoys == 0)).sum().item())
-            down_count = float(((dirs == DOWNLOAD) & (decoys == 0)).sum().item())
-            up_decoy_count = float(((dirs == UPLOAD) & (decoys != 0)).sum().item())
-            down_decoy_count = float(
-                ((dirs == DOWNLOAD) & (decoys != 0)).sum().item()
-            )
-            n_packets[idx] += times.numel()
+            up, down, normal = dirs == UPLOAD, dirs == DOWNLOAD, decoys == 0
+            up_count = np.count_nonzero(up & normal)
+            down_count = np.count_nonzero(down & normal)
+            up_decoy_count = np.count_nonzero(up & ~normal)
+            down_decoy_count = np.count_nonzero(down & ~normal)
+            counts[idx] = up_count, down_count, up_decoy_count, down_decoy_count
+            n_packets[idx] += times.size
             cumulative_normal[idx] += up_count + down_count
             cumulative_decoy[idx] += up_decoy_count + down_decoy_count
 
-            current_bin = int(next_bins[idx])
             next_bins[idx] += 1
             cutoff = (
                 "max_duration" if next_bins[idx] * float(policy.time_step_s)
@@ -329,13 +346,10 @@ def brick_policy_rollout(  # noqa: C901
             )
             if cutoff == "max_packets" and not simulator_done[idx]:
                 packet_cutoffs += 1
-            if endpoint is not None:
-                end_features = _feature_tensors({
-                    feature: [observation(
-                        idx, feature, current_bin, 1, up_count, down_count,
-                        up_decoy_count, down_decoy_count,
-                    )] for feature in fd_features
-                })
+            if endpoint is not None and endpoint.should_record(
+                idx, reasons[idx], cutoff,
+            ):
+                end_features = observations(np.array([idx]), current_bins, 1, counts)
                 end_features[Feats.CURRENT_CLIENT_BRICK] = torch.tensor(
                     [[controller.current_client_bricks()[idx]]],
                 )
@@ -366,23 +380,13 @@ def brick_policy_rollout(  # noqa: C901
                 continue
 
             active_for_policy[idx] = True
-            for feature in fd_features:
-                fd_w[feature].append(
-                    observation(
-                        idx, feature,
-                        current_bin,
-                        1,
-                        up_count,
-                        down_count,
-                        up_decoy_count,
-                        down_decoy_count,
-                    )
-                )
 
         if not active_for_policy.any():
             break
 
-        apply_policy(_feature_tensors(fd_w), active_for_policy)
+        apply_policy(observations(
+            np.flatnonzero(active_for_policy), current_bins, 1, counts,
+        ), active_for_policy)
     else:
         raise RuntimeError(f"brick rollout reached max_steps={max_steps}")
 
@@ -394,7 +398,14 @@ def brick_policy_rollout(  # noqa: C901
             RuntimeWarning, stacklevel=2,
         )
 
-    X_obs = _batch_packet_level_features(X_obs_l, device)
+    packet_tensors = [
+        {
+            feature: [torch.from_numpy(np.concatenate(parts))] if parts else []
+            for feature, parts in trace.items()
+        }
+        for trace in X_obs_l
+    ]
+    X_obs = _batch_packet_level_features(packet_tensors, device)
     if not act_time_bins_l:
         fd = {f: torch.zeros((bs, 1), device=device) for f in fd_features}
         fd.update(
@@ -417,9 +428,14 @@ def brick_policy_rollout(  # noqa: C901
             X_obs,
         )
 
-    act_time_bins = torch.cat(act_time_bins_l, dim=1)
-    fd = {f: torch.cat(vs, dim=1) for f, vs in fd_steps.items()}
-    fd.update({f: torch.cat(vs, dim=1) for f, vs in brick_state_steps.items()})
+    rows = torch.as_tensor(np.concatenate(history_rows), device=device)
+
+    def history(steps, fill_value=0):
+        return _assemble_history(steps, rows, bs, fill_value)
+
+    act_time_bins = history(act_time_bins_l, -1)
+    fd = {f: history(vs) for f, vs in fd_steps.items()}
+    fd.update({f: history(vs, -1) for f, vs in brick_state_steps.items()})
     fd[Feats.TIME_BINS] = fd[Feats.TIME_BINS].masked_fill(act_time_bins < 0, -1)
     fd[Feats.SEQ_LENS] = (act_time_bins >= 0).sum(dim=1).long()
     fd = dict_to_device(fd, device=device)
@@ -428,59 +444,54 @@ def brick_policy_rollout(  # noqa: C901
         fd,
         act_time_bins.to(device),
         actions_l,
-        torch.cat(log_ps_l, dim=1),
-        torch.cat(sel_probs_l, dim=1),
-        torch.cat(values_actor_l, dim=1),
-        {key: torch.cat(steps, dim=1) for key, steps in entropy_steps.items()},
+        history(log_ps_l),
+        history(sel_probs_l),
+        history(values_actor_l),
+        {key: history(steps) for key, steps in entropy_steps.items()},
         X_obs,
     )
 
 
-def _feature_value(
-    feature: Feats,
-    current_bin: int,
-    n_steps: int,
-    up_count: float,
-    down_count: float,
-    up_decoy_count: float,
-    down_decoy_count: float,
-) -> float:
-    if feature == Feats.TIME_BINS:
-        return float(current_bin)
-    if feature == Feats.Dt_BINS:
-        return float(n_steps)
-    if feature == Feats.UP_COUNT:
-        return up_count
-    if feature == Feats.DOWN_COUNT:
-        return down_count
-    if feature == Feats.UP_DECOY_COUNT:
-        return up_decoy_count
-    if feature == Feats.DOWN_DECOY_COUNT:
-        return down_decoy_count
-    if feature == Feats.SILENCE_FLAG:
-        return float(up_count == 0.0 and down_count == 0.0)
-    raise ValueError(f"unsupported brick policy feature: {feature}")
-
-
 def _feature_tensors(
-    values: dict[Feats, list[float]],
+    values: dict[Feats, np.ndarray],
+    device: Any = "cpu",
 ) -> dict[Feats, torch.Tensor]:
-    return {
-        feature: torch.tensor(
-            feature_values,
-            dtype=(
-                torch.long
-                if feature in (Feats.TIME_BINS, Feats.Dt_BINS)
-                else torch.float32
-            ),
-        ).reshape(-1, 1)
-        for feature, feature_values in values.items()
-    }
+    # Feature-major storage keeps each (B, 1) view contiguous while transferring
+    # the whole dtype group once. Convert before stacking to preserve int64 bins.
+    result = {}
+    for dtype, is_bins in ((np.int64, True), (np.float32, False)):
+        keys = [
+            f for f in values
+            if (f in (Feats.TIME_BINS, Feats.Dt_BINS)) == is_bins
+        ]
+        if keys:
+            packed = np.stack([
+                values[f].astype(dtype, copy=False).reshape(-1, 1) for f in keys
+            ])
+            tensors = torch.from_numpy(packed).to(device).unbind(0)
+            result.update(zip(keys, tensors, strict=True))
+    return {f: result[f] for f in values}
+
+
+def _assemble_history(
+    steps: list[torch.Tensor],
+    rows: torch.Tensor,
+    batch_size: int,
+    fill_value: int | float = 0,
+) -> torch.Tensor:
+    """Pad ragged (active, 1, ...) decisions with one differentiable scatter."""
+    values = torch.cat(steps, dim=0).squeeze(1)
+    full = _densify(
+        values, rows.to(values.device), batch_size * len(steps), fill_value,
+    )
+    return full.reshape(
+        len(steps), batch_size, *values.shape[1:],
+    ).transpose(0, 1).contiguous()
 
 
 def _densify(
     x: torch.Tensor,
-    active: torch.Tensor,
+    indices: torch.Tensor,
     bs: int,
     fill_value: int | float = 0,
 ) -> torch.Tensor:
@@ -490,5 +501,4 @@ def _densify(
         device=x.device,
         dtype=x.dtype,
     )
-    full[active] = x
-    return full
+    return full.index_copy_(0, indices, x)

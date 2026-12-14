@@ -413,19 +413,20 @@ class BrickSelectionAgent(nn.Module):
             server_probs, sample
         )
 
+        # Transfer whole columns once; per-trace .item() calls each synchronize
+        # CUDA. Only the simulator's discrete actions leave the autograd graph.
         actions = [
             StepAction(
-                int(time_bins[idx, 0].item()),
+                int(time_bin),
                 {
-                    Actions.CLIENT_BRICK_SELECT: ActSelector(
-                        int(client_selected[idx].item())
-                    ),
-                    Actions.SERVER_BRICK_SELECT: ActSelector(
-                        int(server_selected[idx].item())
-                    ),
+                    Actions.CLIENT_BRICK_SELECT: ActSelector(client),
+                    Actions.SERVER_BRICK_SELECT: ActSelector(server),
                 },
             )
-            for idx in range(time_bins.shape[0])
+            for time_bin, client, server in zip(
+                time_bins[:, 0].tolist(), client_selected.tolist(),
+                server_selected.tolist(), strict=True,
+            )
         ]
         # Regularize the learned distributions, before uniform exploration.
         # Sampling and policy-gradient log probabilities still use the mixture.

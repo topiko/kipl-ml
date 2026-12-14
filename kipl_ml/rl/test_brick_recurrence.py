@@ -1,5 +1,6 @@
 """Recurrent rollout state alignment, reset, bootstrap and truncated BPTT."""
 
+import copy
 import unittest
 from unittest.mock import patch
 
@@ -82,6 +83,30 @@ class TestBrickRecurrence(unittest.TestCase):
             )[4]
             torch.testing.assert_close(end.values[row], expected.reshape(()))
         self.assertFalse(end.values.requires_grad)
+
+    def test_shrinking_batch_gradients_match_independent_rollouts(self):
+        torch.manual_seed(42)
+        batched = self.make_actor()
+        independent = copy.deepcopy(batched)
+        lengths, bricks = [6, 1, 4], [0, 1, 2]
+
+        def loss(result):
+            return (result[3].square().sum() + result[5].square().sum()
+                    + .1 * result[6]["selection_entropy"].sum())
+
+        result, _ = run(batched, lengths, bricks, detach_period=2)
+        loss(result).backward()
+        for length, brick in zip(lengths, bricks, strict=True):
+            result, _ = run(independent, [length], [brick], detach_period=2)
+            loss(result).backward()
+        for (name, actual), (_, expected) in zip(
+            batched.named_parameters(), independent.named_parameters(), strict=True,
+        ):
+            with self.subTest(parameter=name):
+                if expected.grad is None:
+                    self.assertIsNone(actual.grad)
+                else:
+                    torch.testing.assert_close(actual.grad, expected.grad)
 
     def test_detach_period_cuts_history_gradients_but_preserves_outputs(self):
         actor = self.make_actor()
