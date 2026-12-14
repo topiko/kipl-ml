@@ -35,33 +35,38 @@ def get_gae(
     gamma: float,
     bootstrap: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if bootstrap is not None:
-        raise NotImplementedError()
+    """GAE on ragged segments; bootstrap is V(h_H), after the final transition.
 
+    None means zero endpoint continuation. The caller selects zero for task
+    terminals and an endpoint value for genuine collection truncations.
+    Padding resets the residual recurrence, but retains the endpoint value
+    until each row's own last valid step is reached.
+    """
     B, T = rewards.shape
     device = rewards.device
     dtype = rewards.dtype
-
-    # (B, T) mask where valid steps are 1
-    mask = (torch.arange(T, device=device)[None, :] < seq_lens[:, None]).to(dtype)
-
-    # next_mask[t] is 1 iff t+1 is valid (so we can bootstrap/propagate)
-    next_mask = torch.zeros_like(mask)
-    next_mask[:, :-1] = mask[:, 1:]
-
-    # delta_t = r_t + gamma * V_{t+1} * next_mask_t - V_t
-    # last col will be ignored due to next_mask=0
-    values_next = values.roll(shifts=-1, dims=1)
-    deltas = rewards + gamma * values_next * next_mask - values
-    deltas = deltas * mask  # keep padding clean
+    if values.shape != rewards.shape or seq_lens.shape != (B,):
+        raise ValueError("Expected rewards/values (B, T) and seq_lens (B,)")
+    seq_lens = seq_lens.to(device=device)
+    if bool(((seq_lens < 0) | (seq_lens > T)).any()):
+        raise ValueError("Sequence lengths must lie in [0, T]")
+    values = values.to(device=device, dtype=dtype)
+    if bootstrap is None:
+        bootstrap = torch.zeros(B, device=device, dtype=dtype)
+    elif bootstrap.shape != (B,):
+        raise ValueError("bootstrap must have shape (B,)")
+    else:
+        bootstrap = bootstrap.to(device=device, dtype=dtype)
+    mask = torch.arange(T, device=device)[None, :] < seq_lens[:, None]
 
     gae = torch.zeros_like(rewards)
     running = torch.zeros(B, device=device, dtype=dtype)
-    y = lambda_ * gamma
-
+    next_value = bootstrap
     for t in reversed(range(T)):
-        # stop propagation past end
-        running = deltas[:, t] + running * y * next_mask[:, t]
-        gae[:, t] = running * mask[:, t]
+        delta = rewards[:, t] + gamma * next_value - values[:, t]
+        # V(h_H) enters the final TD error; A_H is zero, not a bootstrap value.
+        running = torch.where(mask[:, t], delta + gamma * lambda_ * running, 0.)
+        gae[:, t] = running
+        next_value = torch.where(mask[:, t], values[:, t], bootstrap)
 
     return gae
