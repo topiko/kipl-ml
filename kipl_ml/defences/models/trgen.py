@@ -128,7 +128,12 @@ def _feature_map(
         else:
             v = v.float()
         if (
-            fi in (Feats.SILENCE_FLAG, Feats.PREV_CLF, Feats.MEAN_CLF)
+            fi in (
+                Feats.SILENCE_FLAG,
+                Feats.PREV_CLF,
+                Feats.MEAN_CLF,
+                Feats.LEAGUE_EXPOSURE,
+            )
             or fi in TAM_TIME_STD_FEATURES
         ):
             return v.unsqueeze(-1)  # Dimensionless; classifier scores can be negative.

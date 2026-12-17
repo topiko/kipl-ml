@@ -440,11 +440,13 @@ class TestBrickRecurrentCritic(unittest.TestCase):
         )
         critic = CRITIC01(
             agent, hsize=8, nlayers=1, n_classes=4, use_label=True,
-            label_embedding_dim=3, features=[Feats.PREV_CLF, Feats.MEAN_CLF],
+            label_embedding_dim=3,
+            features=[Feats.PREV_CLF, Feats.MEAN_CLF, Feats.LEAGUE_EXPOSURE],
         )
         x = {
             Feats.PREV_CLF: torch.tensor([[0.0, -3.0, 1.0]]),
             Feats.MEAN_CLF: torch.tensor([[0.0, -3.0, -1.0]]),
+            Feats.LEAGUE_EXPOSURE: torch.tensor([[0.0, 0.25, 1.0]]),
             Feats.LABEL: torch.tensor([[3, 3, 3]]),
         }
         inputs = []
@@ -452,7 +454,9 @@ class TestBrickRecurrentCritic(unittest.TestCase):
             lambda _, args: inputs.append(args[0])
         ):
             output, _ = critic(x, h_detach_period=2, seq_lens=torch.tensor([3]))
-        expected = torch.stack([x[Feats.PREV_CLF], x[Feats.MEAN_CLF]], -1)
+        expected = torch.stack(
+            [x[Feats.PREV_CLF], x[Feats.MEAN_CLF], x[Feats.LEAGUE_EXPOSURE]], -1
+        )
         torch.testing.assert_close(torch.cat(inputs, dim=1), expected)
         output[Feats.STATE_VALUE].sum().backward()
         grad = critic.label_embedding.weight.grad

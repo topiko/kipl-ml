@@ -82,6 +82,7 @@ class Feats(StrEnum):
     # Critic-only scores from completed decision windows.
     PREV_CLF = "prev_clf"
     MEAN_CLF = "mean_clf"
+    LEAGUE_EXPOSURE = "league_exposure"
     # Pre-action selector state; -1 marks padded rollout entries.
     CURRENT_CLIENT_BRICK = "current_client_brick"
     CURRENT_SERVER_BRICK = "current_server_brick"
