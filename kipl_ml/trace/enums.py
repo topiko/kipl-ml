@@ -79,6 +79,9 @@ class Feats(StrEnum):
     WINDOW_BINS = "window-bins"
     SILENCE_FLAG = "silence_flag"
     DISC_ID = "disc_id"
+    # Critic-only scores from completed decision windows.
+    PREV_CLF = "prev_clf"
+    MEAN_CLF = "mean_clf"
     # Pre-action selector state; -1 marks padded rollout entries.
     CURRENT_CLIENT_BRICK = "current_client_brick"
     CURRENT_SERVER_BRICK = "current_server_brick"

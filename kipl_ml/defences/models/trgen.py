@@ -127,8 +127,11 @@ def _feature_map(
             v = v.float() * dt
         else:
             v = v.float()
-        if fi == Feats.SILENCE_FLAG or fi in TAM_TIME_STD_FEATURES:
-            return v.unsqueeze(-1)  # Already dimensionless and bounded.
+        if (
+            fi in (Feats.SILENCE_FLAG, Feats.PREV_CLF, Feats.MEAN_CLF)
+            or fi in TAM_TIME_STD_FEATURES
+        ):
+            return v.unsqueeze(-1)  # Dimensionless; classifier scores can be negative.
         if fi in (Feats.TIME_BINS, Feats.TAM_TIMES):
             return (v / (v + 10)).unsqueeze(-1)
         return torch.log1p(v).unsqueeze(-1)
@@ -971,7 +974,9 @@ class CRITIC01(nn.Module):
         # feature path and parameter shapes remain unchanged.
         brick_counts = getattr(self, "brick_counts", {})
         scalar_features = [
-            feature for feature in self.features if feature not in brick_counts
+            feature
+            for feature in self.features
+            if feature not in brick_counts and feature != Feats.LABEL
         ]
         fs = _feature_map(x, scalar_features, dt=float(self.time_step_s))
         assert isinstance(fs, list)

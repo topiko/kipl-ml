@@ -434,6 +434,33 @@ class TestRNNDefenceAgentCompatibility(unittest.TestCase):
 
 
 class TestBrickRecurrentCritic(unittest.TestCase):
+    def test_signed_classifier_scores_and_separate_label_embedding(self):
+        agent = BrickSelectionAgent(
+            time_step_s=0.5, n_time_steps=2, n_client_bricks=2, n_server_bricks=2
+        )
+        critic = CRITIC01(
+            agent, hsize=8, nlayers=1, n_classes=4, use_label=True,
+            label_embedding_dim=3, features=[Feats.PREV_CLF, Feats.MEAN_CLF],
+        )
+        x = {
+            Feats.PREV_CLF: torch.tensor([[0.0, -3.0, 1.0]]),
+            Feats.MEAN_CLF: torch.tensor([[0.0, -3.0, -1.0]]),
+            Feats.LABEL: torch.tensor([[3, 3, 3]]),
+        }
+        inputs = []
+        with critic.scaler.register_forward_pre_hook(
+            lambda _, args: inputs.append(args[0])
+        ):
+            output, _ = critic(x, h_detach_period=2, seq_lens=torch.tensor([3]))
+        expected = torch.stack([x[Feats.PREV_CLF], x[Feats.MEAN_CLF]], -1)
+        torch.testing.assert_close(torch.cat(inputs, dim=1), expected)
+        output[Feats.STATE_VALUE].sum().backward()
+        grad = critic.label_embedding.weight.grad
+        assert grad is not None
+        self.assertTrue(grad.isfinite().all())
+        self.assertGreater(grad[3].abs().sum().item(), 0)
+        self.assertEqual(grad[:3].count_nonzero().item(), 0)
+
     def test_brick_one_hot_inputs_preserve_padding_through_detach(self):
         agent = BrickSelectionAgent(
             time_step_s=1.0, n_time_steps=2, n_client_bricks=2, n_server_bricks=3
