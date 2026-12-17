@@ -191,6 +191,9 @@ def brick_policy_rollout(  # noqa: C901
             if not pct or any(not np.isfinite(v) or v < 0 for v in pct):
                 raise ValueError("Expected finite nonnegative bw_budgets_pct")
             budgets = rng.choice(pct, size=bs) / 100.0
+    use_utilization = Feats.BW_UTILIZATION in fd_features
+    if use_utilization and not np.all(np.isfinite(budgets) & (budgets > 0)):
+        raise ValueError("bw_utilization requires positive finite bandwidth budgets")
     cumulative_normal = np.zeros(bs)
     cumulative_decoy = np.zeros(bs)
 
@@ -208,6 +211,12 @@ def brick_policy_rollout(  # noqa: C901
             Feats.CUM_NORMAL_COUNT: cumulative_normal[indices],
             Feats.CUM_DECOY_COUNT: cumulative_decoy[indices],
         }
+        if use_utilization:
+            # Only completed windows count. Keep early decoys visible before
+            # the first normal packet, and retain overruns above one.
+            values[Feats.BW_UTILIZATION] = values[Feats.CUM_DECOY_COUNT] / (
+                values[Feats.BW_BUDGET] * np.maximum(values[Feats.CUM_NORMAL_COUNT], 1)
+            )
         try:
             return _feature_tensors({f: values[f] for f in fd_features}, device)
         except KeyError as error:

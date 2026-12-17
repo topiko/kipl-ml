@@ -33,11 +33,12 @@ class ScriptedController(FakeBrickController):
         return [self.step_count >= len(script) for script in self.scripts]
 
 
-def rollout(controller):
+def rollout(controller, budget_pct=50.):
     policy: Any = FakeBrickPolicy()
     policy.features = (*policy.features, Feats.BW_BUDGET,
-                       Feats.CUM_NORMAL_COUNT, Feats.CUM_DECOY_COUNT)
-    policy.train_env = {"bw_budgets_pct": [50.]}
+                       Feats.CUM_NORMAL_COUNT, Feats.CUM_DECOY_COUNT,
+                       Feats.BW_UTILIZATION)
+    policy.train_env = {"bw_budgets_pct": [budget_pct]}
     endpoint = RolloutEnd(controller.batch_size, torch.device("cpu"))
     result = brick_policy_rollout(
         policy, ["unused"] * controller.batch_size, "cpu", client_bricks=None,
@@ -72,6 +73,9 @@ class TestBrickObservations(unittest.TestCase):
         self.assertEqual(fd[Feats.CUM_NORMAL_COUNT][0].tolist(), [0., 2., 2.])
         self.assertEqual(fd[Feats.CUM_DECOY_COUNT][0].tolist(), [0., 2., 2.])
         self.assertEqual(fd[Feats.BW_BUDGET][0].tolist(), [.5, .5, .5])
+        self.assertEqual(fd[Feats.BW_UTILIZATION].tolist(), [[0., 2., 2.], [0.] * 3])
+        torch.testing.assert_close(end.features[Feats.BW_UTILIZATION].flatten(),
+                                   torch.tensor([4 / 3, 2.]))
         self.assertEqual(fd[Feats.TIME_BINS].dtype, torch.long)
         self.assertEqual(fd[Feats.UP_COUNT].dtype, torch.float32)
         self.assertEqual(end.features[Feats.TIME_BINS].flatten().tolist(), [2, 0])
@@ -90,6 +94,14 @@ class TestBrickObservations(unittest.TestCase):
                          [[1., -1., 1., -1., 1.], [-1., 0., 0., 0., 0.]])
         self.assertEqual(packets[Feats.DECOY].tolist(),
                          [[0., 0., 1., 1., 0.], [2., 0., 0., 0., 0.]])
+
+    def test_utilization_before_first_normal_and_at_allowance(self):
+        windows = [window([1e8], [1], [1]), window([2e8, 3e8], [1, -1], [0, 0]),
+                   window([], [], [])]
+        result, _ = rollout(ScriptedController([windows]))
+        self.assertEqual(result[0][Feats.BW_UTILIZATION].tolist(), [[0., 2., 1.]])
+        with self.assertRaisesRegex(ValueError, "positive finite"):
+            rollout(ScriptedController([windows]), budget_pct=0.)
 
     def test_packet_history_owns_reused_controller_buffers(self):
         class ReusedController(FakeBrickController):
