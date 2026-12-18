@@ -26,6 +26,54 @@ def observation(time=0., count=0.):
 
 
 class TestBrickControllers(unittest.TestCase):
+    def test_bw_mlps_add_independent_logit_biases_and_leave_history_intact(self):
+        def build(width):
+            torch.manual_seed(42)
+            return BrickSelectionAgent(
+                time_step_s=.5, n_time_steps=1, n_client_bricks=3, n_server_bricks=4,
+                features=(Feats.BW_UTILIZATION, Feats.UP_COUNT, Feats.BW_BUDGET),
+                controller="rnn", bw_mlp_hidden_size=width, stay_bias=.2,
+            )
+
+        actor, baseline = build(32), build(0)
+        x = {k: v.expand(3, 1) for k, v in observation().items()}
+        x[Feats.BW_BUDGET] = torch.tensor([[.5], [3.], [.5]])
+        x[Feats.BW_UTILIZATION] = torch.tensor([[0.], [0.], [1.5]])
+        current = torch.tensor([1, 1, 1])
+        args = (x, actor._action_time_bins(x), current, current, None)
+        reference = baseline._recurrent_outputs(*args)
+        torch.testing.assert_close(actor._recurrent_outputs(*args), reference,
+                                   atol=0, rtol=0)
+
+        # Isolate allowance on the client and utilization on the server.
+        with torch.no_grad():
+            for i, head in enumerate((actor.client_bw_mlp, actor.server_bw_mlp)):
+                head[0].weight.zero_()
+                head[0].weight[0, i] = 1.
+                head[0].bias.zero_()
+                head[-1].weight[0, 0] = 1.
+        client, server, values, state = actor._recurrent_outputs(*args)
+        for logits, old, feature in (
+            (client, reference[0], Feats.BW_BUDGET),
+            (server, reference[1], Feats.BW_UTILIZATION),
+        ):
+            expected = torch.zeros_like(logits)
+            expected[:, :1] = torch.nn.functional.silu(x[feature].log1p())
+            torch.testing.assert_close(logits - old, expected)
+        torch.testing.assert_close((values, state), reference[2:])
+        actor.act_step(x, current, current, sample=False)[2].sum().backward()
+        for head in (actor.client_bw_mlp, actor.server_bw_mlp):
+            self.assertGreater(head[0].weight.grad.abs().sum().item(), 0.)
+            self.assertGreater(head[-1].weight.grad.abs().sum().item(), 0.)
+
+    def test_bw_mlp_requires_gru_and_both_features(self):
+        with self.assertRaisesRegex(ValueError, "rnn controller"):
+            make_actor("hybrid", bw_mlp_hidden_size=32)
+        with self.assertRaisesRegex(ValueError, "bw_budget and bw_utilization"):
+            make_actor("rnn", bw_mlp_hidden_size=32)
+        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+            make_actor("rnn", bw_mlp_hidden_size=-1)
+
     def test_table_only_uses_current_brick_including_initial_action(self):
         actor = make_actor("table", learn_values=False)
         self.assertEqual(actor.features, ())

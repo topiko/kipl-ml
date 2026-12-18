@@ -38,6 +38,15 @@ def _validate_features(features: Sequence[Feats]) -> tuple[Feats, ...]:
     return features
 
 
+def _zero_output_mlp(
+    inputs: int, width: int, outputs: int, activation: nn.Module,
+) -> nn.Sequential:
+    output = nn.Linear(width, outputs)
+    nn.init.zeros_(output.weight)
+    nn.init.zeros_(output.bias)
+    return nn.Sequential(nn.Linear(inputs, width), activation, output)
+
+
 def _resolve_n_time_steps(
     n_time_steps: int | None,
     time_steps: int | None,
@@ -82,6 +91,7 @@ class BrickSelectionAgent(nn.Module):
     only source of current-brick-dependent actor logits.
     Table uses only the current brick. RNN uses scaled observations and each
     side's brick in separate GRUs; its (B, 2, H) state belongs to the rollout.
+    Optional side-specific MLPs add allowance/utilization biases to GRU logits.
     Transformer keeps a bounded (B, T, input_width) history of scaled tokens.
     """
 
@@ -99,6 +109,7 @@ class BrickSelectionAgent(nn.Module):
         train_env: dict[str, object] | None = None,
         *,
         controller: str = "hybrid",
+        bw_mlp_hidden_size: int = 0,
         transformer_nhead: int = 2,
         transformer_nlayer: int = 2,
         transformer_max_tokens: int = 32,
@@ -132,11 +143,15 @@ class BrickSelectionAgent(nn.Module):
         self.prob_eps = float(prob_eps)
         self.train_env = {} if train_env is None else dict(train_env)
 
+        if bw_mlp_hidden_size and controller != "rnn":
+            raise ValueError("The bandwidth MLP requires the rnn controller")
         if self.is_recurrent:
             self._init_history_controller(
                 stay_bias, transformer_nhead, transformer_nlayer,
                 transformer_max_tokens, transformer_qk_norm,
             )
+            if bw_mlp_hidden_size:
+                self._init_bw_mlps(bw_mlp_hidden_size)
             return
 
         client_logits = torch.zeros(
@@ -212,15 +227,25 @@ class BrickSelectionAgent(nn.Module):
         self.stay_bias = float(stay_bias)
 
     def _feature_head(self, input_size: int, output_size: int) -> nn.Sequential:
-        output = nn.Linear(self.feature_hidden_size, output_size)
-        nn.init.zeros_(output.weight)
-        nn.init.zeros_(output.bias)
-        head = nn.Sequential(
-            nn.Linear(input_size, self.feature_hidden_size),
-            nn.Tanh(),
-            output,
+        return _zero_output_mlp(
+            input_size, self.feature_hidden_size, output_size, nn.Tanh(),
         )
-        return head
+
+    def _init_bw_mlps(self, width: int) -> None:
+        if type(width) is not int or width < 1:
+            raise ValueError("bw_mlp_hidden_size must be a nonnegative integer")
+        inputs = (Feats.BW_BUDGET, Feats.BW_UTILIZATION)
+        if not set(inputs).issubset(self.features):
+            raise ValueError("The bandwidth MLP requires bw_budget and bw_utilization")
+        self.bw_indices = tuple(self.features.index(f) for f in inputs)
+        # Keep the downstream critic initialization and sampling RNG unchanged.
+        with torch.random.fork_rng(devices=[]):
+            self.client_bw_mlp = _zero_output_mlp(
+                2, width, self.n_client_bricks, nn.SiLU(),
+            )
+            self.server_bw_mlp = _zero_output_mlp(
+                2, width, self.n_server_bricks, nn.SiLU(),
+            )
 
     @property
     def time_step_s(self) -> float:
@@ -391,11 +416,14 @@ class BrickSelectionAgent(nn.Module):
             self.rnn_value_head(value_input) if self.rnn_value_head is not None
             else features.new_zeros((features.shape[0], 1))
         )
-        return (
-            self.client_rnn_head(client_h) + self.stay_bias * client_brick,
-            self.server_rnn_head(server_h) + self.stay_bias * server_brick,
-            values, state,
-        )
+        client_logits = self.client_rnn_head(client_h) + self.stay_bias * client_brick
+        server_logits = self.server_rnn_head(server_h) + self.stay_bias * server_brick
+        if indices := getattr(self, "bw_indices", ()):
+            # Reuse the GRUs' log1p features in a fixed order, including at t=0.
+            bw = torch.stack([features[:, i] for i in indices], dim=1)
+            client_logits = client_logits + self.client_bw_mlp(bw)
+            server_logits = server_logits + self.server_bw_mlp(bw)
+        return client_logits, server_logits, values, state
 
     def _action_outputs(
         self, time_bins: torch.Tensor, client_logits: torch.Tensor,
