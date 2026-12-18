@@ -19,6 +19,7 @@ from kipl_ml.data.wf_dataset import InformativeDataset, WFDataset
 from kipl_ml.defences.base import NoDefence
 from kipl_ml.defences.nndefs import BrickSelectionDef, RNNDef
 from kipl_ml.logging.logger import TQDM_W, get_logger
+from kipl_ml.metrics.packet_delay import delay_to_percentile, normal_delivery
 
 logger = get_logger(__name__)
 
@@ -48,7 +49,7 @@ def _trace_randomness(owner, seed: int):
 
 
 class _OverheadDataset(Dataset):
-    """Write one paired simulation per worker task; return only its index."""
+    """Write one paired simulation and return its normal-packet p95 delay."""
 
     def __init__(self, dataset, defence, dir_orig, dir_defended, dataset_name):
         self.base = InformativeDataset(dataset)
@@ -78,7 +79,9 @@ class _OverheadDataset(Dataset):
             path = directory / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(tensor_dict_to_str(trace), encoding="utf-8")
-        return index
+        return delay_to_percentile(
+            normal_delivery(original), normal_delivery(defended),
+        ).item()
 
 
 def _make_tmp(
@@ -127,8 +130,8 @@ def _make_tmp(
     )
 
     with tqdm(dl, desc="tmp files", ncols=TQDM_W, total=len(dl)) as pbar:
-        for _ in pbar:
-            pass  # Workers finish both files before returning a completion.
+        delays = (batch.item() for batch in pbar)
+        return [delay for delay in delays if math.isfinite(delay)]
 
 
 def get_overheads(
@@ -160,7 +163,7 @@ def get_overheads(
             for prefix in ("orig", f"defended_{dataset.defence.name}")
         ]
 
-        _make_tmp(
+        delays = _make_tmp(
             dataset,
             Path(dirs[0]),
             Path(dirs[1]),
@@ -172,6 +175,11 @@ def get_overheads(
         overheads = compute_overheads(dirs[0], dirs[1], max_len, real_world)
 
     overheads_fin = _format_overheads(overheads)
+    if not max_len and not real_world:
+        overheads_fin["def.delay_to_p95_count"] = len(delays)
+        overheads_fin["def.delay_to_p95_mean"] = (
+            math.fsum(delays) / len(delays) if delays else math.nan
+        )
 
     if full_output:
         for k, v in overheads.items():

@@ -18,6 +18,7 @@ from kipl_ml.logging.utils import log_multiline
 from kipl_ml.network.network import NetworkContextIntDict
 from kipl_ml.rl.brick_simulate import (
     DEFAULT_BRICK_MAX_SIM_STEPS,
+    BrickRollout,
     BrickSpecCollection,
     brick_policy_rollout,
 )
@@ -267,11 +268,19 @@ class BrickSelectionDef(_NNDef):
                 f"{self.__class__.__name__} requires explicit network_context"
             )
 
+        trace, _ = self.replay_with_history(trace_path, network_context, trim_raw)
+        return trace
+
+    def replay_with_history(
+        self, trace_path: os.PathLike, network_context: NetworkContextIntDict,
+        trim_raw: int = 0,
+    ) -> tuple[dict[Feats, torch.Tensor], BrickRollout]:
+        """Return the packet trace and the single rollout that generated it."""
         self._load_random_state_dict(self.rng)
         policy = cast(BrickSelectionAgent, self.defense_model)
 
         with torch.inference_mode():
-            *_, trace_d = brick_policy_rollout(
+            rollout = brick_policy_rollout(
                 policy=policy,
                 trace_paths=[str(trace_path)],
                 device=torch.device("cpu"),
@@ -290,6 +299,6 @@ class BrickSelectionDef(_NNDef):
                 max_sim_steps=self.max_sim_steps,
             )
 
-        trace_d = {k: v.squeeze(0) for k, v in trace_d.items()}
+        trace_d = {k: v.squeeze(0) for k, v in rollout[-1].items()}
         trace_d[Feats.SIZES] = torch.ones_like(trace_d[Feats.TIMES])
-        return trace_d
+        return trace_d, rollout

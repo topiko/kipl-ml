@@ -66,6 +66,15 @@ def fixture(root, count=12, fail=False):
 
 
 class TestParallelOverheads(unittest.TestCase):
+    def test_p95_uses_the_same_unclamped_simulation_pair(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = metrics.get_overheads(fixture(root, count=3), 1., num_workers=1)
+            delays = [sum(json.loads(p.read_text())["draws"])
+                      for p in root.rglob("*.defended.json")]
+            self.assertEqual(summary["def.delay_to_p95_count"], 3)
+            self.assertAlmostEqual(summary["def.delay_to_p95_mean"], np.mean(delays), 5)
+
     def test_pairs_and_metrics_match_across_worker_counts_and_spawn(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

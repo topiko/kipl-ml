@@ -5,15 +5,18 @@ from typing import cast
 from unittest.mock import patch
 
 import pandas as pd
+import torch
 
 from kipl_ml.data.assets import DATASET, TRACE_F_PATH
 from kipl_ml.data.wf_dataset import WFDataset
 from kipl_ml.metrics import defence_netwk_metrics as metrics
+from kipl_ml.trace.enums import Feats
 
 
 class TestOverheadLimits(unittest.TestCase):
     def test_evaluation_can_preserve_policy_limits_and_trim(self):
         observed = []
+        trace = {Feats.TIMES: torch.ones(1), Feats.DIRS: torch.ones(1)}
 
         class Defence:
             _n_packets = 123
@@ -21,7 +24,7 @@ class TestOverheadLimits(unittest.TestCase):
 
             def __call__(self, _path, _machine, *, trim_raw, network_context):
                 observed.append((self._n_packets, self._max_dur_s, trim_raw))
-                return {}
+                return trace
 
         class Dataset:
             defence = Defence()
@@ -46,7 +49,7 @@ class TestOverheadLimits(unittest.TestCase):
                 return len(self.base.meta_df)
 
             def __getitem__(self, index):
-                return {}, 0, index, {}
+                return trace, 0, index, {}
 
             @property
             def trim_raw(self):
